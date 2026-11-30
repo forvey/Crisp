@@ -328,6 +328,8 @@ final class AutoBrightnessService: ObservableObject, @unchecked Sendable {
 @MainActor
 final class DisplayManagerAccessor {
     static let shared = DisplayManagerAccessor()
-    var displays: [DisplayInfo] = []
+    var displays: [DisplayInfo] = [] {
+        didSet { BrightnessKeyService.shared.refreshRoutingSnapshot() }
+    }
     private init() {}
 }

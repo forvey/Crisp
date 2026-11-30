@@ -12,7 +12,9 @@ import os.log
 @MainActor
 final class VolumeService: ObservableObject {
     static let shared = VolumeService()
-    private init() {}
+    private init() {
+        installDefaultOutputObserver()
+    }
 
     private static let log = Logger(subsystem: "com.crisp.app", category: "volume")
 
@@ -56,6 +58,7 @@ final class VolumeService: ObservableObject {
         UserDefaults.standard.set(Array(forcedCapable), forKey: forcedKey)
         // Un-forcing keeps the feature only if a real probe ever succeeded.
         display.volumeSupported = on || rememberedCapable.contains(display.displayUUID)
+        BrightnessKeyService.shared.refreshRoutingSnapshot()
     }
 
     /// Drop per-display state for a disconnected display so a reused
@@ -78,6 +81,7 @@ final class VolumeService: ObservableObject {
         // current level whenever it works.
         if rememberedCapable.contains(display.displayUUID) || forcedCapable.contains(display.displayUUID) {
             display.volumeSupported = true
+            BrightnessKeyService.shared.refreshRoutingSnapshot()
         }
         let id = display.displayID
         let uuid = display.displayUUID
@@ -98,6 +102,7 @@ final class VolumeService: ObservableObject {
                 self.ddcMax[id] = volumeMax
                 display.volumeSupported = true
                 self.rememberCapable(uuid)
+                BrightnessKeyService.shared.refreshRoutingSnapshot()
                 // Adopt the hardware level only while our writer is idle, so a
                 // stale cached read never fights an in-flight drag.
                 if self.pending[id] == nil, !self.pumpActive.contains(id) {
@@ -149,6 +154,51 @@ final class VolumeService: ObservableObject {
 
     // MARK: - Volume-key routing
 
+    private struct CachedDefaultOutput: Sendable {
+        var deviceID: AudioDeviceID = 0
+        var name: String?
+        var transport: UInt32?
+    }
+
+    private let audioCacheQueue = DispatchQueue(label: "com.crisp.volume.default-output", qos: .utility)
+    private var defaultOutputObserverInstalled = false
+    private var cachedDefaultOutput: CachedDefaultOutput?
+
+    private func installDefaultOutputObserver() {
+        guard !defaultOutputObserverInstalled else { return }
+        defaultOutputObserverInstalled = true
+        refreshDefaultOutputCacheAsync()
+
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &address, audioCacheQueue
+        ) { [weak self] _, _ in
+            guard let self else { return }
+            let snapshot = Self.queryDefaultOutput()
+            Task { @MainActor [weak self] in
+                self?.cachedDefaultOutput = snapshot
+                BrightnessKeyService.shared.refreshRoutingSnapshot()
+            }
+        }
+        if status != noErr {
+            Self.log.notice("default output listener failed (\(status)); falling back to direct CoreAudio lookup")
+        }
+    }
+
+    private func refreshDefaultOutputCacheAsync() {
+        audioCacheQueue.async { [weak self] in
+            let snapshot = Self.queryDefaultOutput()
+            Task { @MainActor [weak self] in
+                self?.cachedDefaultOutput = snapshot
+                BrightnessKeyService.shared.refreshRoutingSnapshot()
+            }
+        }
+    }
+
     /// The external display whose speakers own the default audio output, or
     /// nil to pass the keys through untouched. Matches by device name, with a
     /// single-candidate HDMI/DisplayPort fallback when names differ.
@@ -158,6 +208,28 @@ final class VolumeService: ObservableObject {
         let candidates = displays.filter { !$0.isBuiltin && $0.volumeSupported }
         guard !candidates.isEmpty else { return nil }
 
+        let output: CachedDefaultOutput
+        if let cached = cachedDefaultOutput {
+            output = cached
+        } else {
+            let queried = Self.queryDefaultOutput()
+            cachedDefaultOutput = queried
+            output = queried
+        }
+        guard output.deviceID != 0 else { return nil }
+
+        if let name = output.name,
+           let byName = candidates.first(where: { $0.name == name }) {
+            return byName
+        }
+        if candidates.count == 1, let transport = output.transport,
+           transport == kAudioDeviceTransportTypeHDMI || transport == kAudioDeviceTransportTypeDisplayPort {
+            return candidates[0]
+        }
+        return nil
+    }
+
+    private nonisolated static func queryDefaultOutput() -> CachedDefaultOutput {
         var deviceID = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
@@ -167,20 +239,15 @@ final class VolumeService: ObservableObject {
         )
         guard AudioObjectGetPropertyData(
             AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID
-        ) == noErr, deviceID != 0 else { return nil }
-
-        if let name = audioDeviceName(deviceID),
-           let byName = candidates.first(where: { $0.name == name }) {
-            return byName
-        }
-        if candidates.count == 1, let transport = audioTransportType(deviceID),
-           transport == kAudioDeviceTransportTypeHDMI || transport == kAudioDeviceTransportTypeDisplayPort {
-            return candidates[0]
-        }
-        return nil
+        ) == noErr, deviceID != 0 else { return CachedDefaultOutput() }
+        return CachedDefaultOutput(
+            deviceID: deviceID,
+            name: audioDeviceName(deviceID),
+            transport: audioTransportType(deviceID)
+        )
     }
 
-    private func audioDeviceName(_ deviceID: AudioDeviceID) -> String? {
+    private nonisolated static func audioDeviceName(_ deviceID: AudioDeviceID) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertyName,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -193,7 +260,7 @@ final class VolumeService: ObservableObject {
         return cf as String
     }
 
-    private func audioTransportType(_ deviceID: AudioDeviceID) -> UInt32? {
+    private nonisolated static func audioTransportType(_ deviceID: AudioDeviceID) -> UInt32? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyTransportType,
             mScope: kAudioObjectPropertyScopeGlobal,

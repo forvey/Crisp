@@ -1,21 +1,73 @@
 import AppKit
 import CoreGraphics
 import ApplicationServices
-import os.log
+import os
 
 // MARK: - C Event Tap Callback
 
-/// Global C callback for the CGEventTap. `userInfo` carries an Unmanaged<BrightnessKeyService>.
-/// The tap is registered on the main run loop, so this callback always fires on the main thread.
+/// Global C callback for the CGEventTap. `userInfo` carries a TapContext owned
+/// for the full lifetime of the tap's dedicated background run loop.
 private func brightnessKeyEventCallback(
     proxy: CGEventTapProxy,
     type: CGEventType,
     event: CGEvent,
     userInfo: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    guard let userInfo else { return Unmanaged.passRetained(event) }
-    let service = Unmanaged<BrightnessKeyService>.fromOpaque(userInfo).takeUnretainedValue()
-    return service.handleEventFromCallback(type: type, event: event)
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let context = Unmanaged<BrightnessKeyTapContext>.fromOpaque(userInfo).takeUnretainedValue()
+    guard let service = context.service else { return Unmanaged.passUnretained(event) }
+    return service.handleEventFromCallback(type: type, event: event, generation: context.generation)
+}
+
+private final class BrightnessKeyTapContext {
+    weak var service: BrightnessKeyService?
+    let generation: UUID
+    init(service: BrightnessKeyService, generation: UUID) {
+        self.service = service
+        self.generation = generation
+    }
+}
+
+/// Dedicated run-loop thread hosting the global CGEventTap so main-thread UI,
+/// display-reconfiguration, or CoreAudio stalls can never freeze keyboard input.
+private final class KeyTapThread: @unchecked Sendable {
+    private let lock = NSLock()
+    private var loop: CFRunLoop?
+    private var stopping = false
+
+    func start(body: @escaping @Sendable (CFRunLoop) -> Void) {
+        let worker = Thread { [self] in
+            let current = CFRunLoopGetCurrent()!
+            var sourceContext = CFRunLoopSourceContext()
+            let keepAlive = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &sourceContext)
+            CFRunLoopAddSource(current, keepAlive, .commonModes)
+            lock.lock()
+            loop = current
+            let shouldRun = !stopping
+            lock.unlock()
+            if shouldRun {
+                body(current)
+            }
+            CFRunLoopRemoveSource(current, keepAlive, .commonModes)
+            lock.lock()
+            loop = nil
+            lock.unlock()
+        }
+        worker.name = "com.crisp.app.brightness-key-tap"
+        worker.qualityOfService = .userInteractive
+        worker.start()
+    }
+
+    func requestStop() {
+        lock.lock()
+        stopping = true
+        let current = loop
+        lock.unlock()
+        if let current {
+            CFRunLoopPerformBlock(current, CFRunLoopMode.commonModes.rawValue) { CFRunLoopStop(current) }
+            CFRunLoopWakeUp(current)
+        }
+    }
 }
 
 // MARK: - BrightnessKeyService
@@ -29,18 +81,81 @@ private func brightnessKeyEventCallback(
 @MainActor
 final class BrightnessKeyService: @unchecked Sendable {
     static let shared = BrightnessKeyService()
-    private init() {}
+    private init() {
+        installObservers()
+    }
+
+    // MARK: - Routing Snapshot
+
+    private struct ExternalDisplayBounds: Sendable {
+        let id: CGDirectDisplayID
+        let bounds: CGRect
+    }
+
+    private struct RoutingSnapshot: Sendable {
+        var hasExplicitTargets = false
+        var externalDisplays: [ExternalDisplayBounds] = []
+        var volumeTargetID: CGDirectDisplayID?
+    }
+
+    private nonisolated let routingLock = OSAllocatedUnfairLock(initialState: RoutingSnapshot())
+
+    /// Updates the lock-guarded snapshot read by the background CGEventTap callback
+    /// so key routing never hops to MainActor or performs synchronous CoreAudio IPC.
+    func refreshRoutingSnapshot() {
+        let displays = DisplayManagerAccessor.shared.displays
+        let hasExplicit = explicitTargets() != nil
+        let externals = displays.compactMap { display -> ExternalDisplayBounds? in
+            guard !display.isBuiltin else { return nil }
+            let bounds = CGDisplayBounds(display.displayID)
+            guard !bounds.isEmpty else { return nil }
+            return ExternalDisplayBounds(id: display.displayID, bounds: bounds)
+        }
+        let volumeTargetID = VolumeService.shared.displayForDefaultAudioOutput(in: displays)?.displayID
+        routingLock.withLock { state in
+            state.hasExplicitTargets = hasExplicit
+            state.externalDisplays = externals
+            state.volumeTargetID = volumeTargetID
+        }
+    }
 
     // MARK: - Private State
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    /// Retained Unmanaged reference passed into the C callback. Released in stop().
-    private var selfRetained: Unmanaged<BrightnessKeyService>?
+    private var tapThread: KeyTapThread?
+    private var tapGeneration = UUID()
+    private var screenObserver: NSObjectProtocol?
+    private var accessibilityObserver: NSObjectProtocol?
     /// Monotonic time (systemUptime) of the last tap disable. retryUntilArmed
     /// waits rearmSettleDelay past this before re-arming, to avoid the freeze
     /// a re-arm during an unresolved revoke causes. (kome)
     private var disabledAt: TimeInterval = 0
+
+    private func installObservers() {
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshRoutingSnapshot() }
+        }
+        accessibilityObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.accessibility.api"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleAccessibilityChange() }
+        }
+    }
+
+    private func handleAccessibilityChange() {
+        if tapThread != nil {
+            guard !AXIsProcessTrusted() else { return }
+            Self.log.notice("Accessibility trust revoked, tearing the key tap down immediately")
+            disabledAt = ProcessInfo.processInfo.systemUptime
+            stop()
+            retryUntilArmed()
+        } else if AXIsProcessTrusted() {
+            armIfSettled()
+        }
+    }
 
     // MARK: - NX Media Key Constants
     // `nonisolated` (immutable Sendable constants) so the nonisolated tap
@@ -64,71 +179,80 @@ final class BrightnessKeyService: @unchecked Sendable {
 
     // MARK: - Start / Stop
 
-    /// Installs the event tap. Requires Accessibility permissions.
-    /// Safe to call multiple times, a running tap will not be re-created.
+    /// Installs the event tap on a dedicated background run loop. Requires Accessibility
+    /// permissions. Safe to call multiple times; a running tap will not be re-created.
     func start() {
-        guard eventTap == nil else { return }
+        guard tapThread == nil else { return }
+        refreshRoutingSnapshot()
 
         // Try creating the tap directly, AXIsProcessTrusted can be unreliable
         // with ad-hoc signed Debug builds (TCC entry invalidates after each rebuild).
-        let retained = Unmanaged.passRetained(self)
-        selfRetained = retained
-
-        // Also tap keyDown (type 10), not just NX_SYSDEFINED. When there is no built-in display to
-        // target (e.g. clamshell) macOS can suppress the brightness NX_SYSDEFINED aux event while
-        // the raw keyDown still flows, so a SYSDEFINED-only tap goes dead there. See the keyDown
-        // fallback in handleEventFromCallback. (issue #21)
         let mask = CGEventMask(1 << Self.cgEventTypeSystemDefinedRaw)
             | CGEventMask(1 << CGEventType.keyDown.rawValue)
+        let generation = UUID()
+        let ready = DispatchSemaphore(value: 0)
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let runner = KeyTapThread()
 
-        let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: brightnessKeyEventCallback,
-            userInfo: retained.toOpaque()
-        )
+        tapGeneration = generation
+        tapThread = runner
 
-        guard let tap else {
-            retained.release()
-            selfRetained = nil
+        runner.start { [weak self] current in
+            guard let self else { ready.signal(); return }
+            let context = BrightnessKeyTapContext(service: self, generation: generation)
+            let userInfo = Unmanaged.passUnretained(context).toOpaque()
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: brightnessKeyEventCallback,
+                userInfo: userInfo
+            ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+                ready.signal()
+                return
+            }
+
+            withExtendedLifetime(context) {
+                CFRunLoopAddSource(current, source, .commonModes)
+                started.withLock { $0 = true }
+                ready.signal()
+                CFRunLoopRun()
+                // Remove source before disabling and invalidating so no synthetic
+                // tapDisabledByUserInput callback can re-enter during teardown.
+                CFRunLoopRemoveSource(current, source, .commonModes)
+                CGEvent.tapEnable(tap: tap, enable: false)
+                CFMachPortInvalidate(tap)
+            }
+        }
+
+        _ = ready.wait(timeout: .now() + 0.5)
+        guard started.withLock({ $0 }) else {
+            runner.requestStop()
+            tapThread = nil
             retryUntilArmed()
             return
         }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        self.eventTap = tap
-        self.runLoopSource = source
         stopRetrying()
         startTrustWatchdog()
         Self.log.notice("key tap armed")
     }
 
-    /// Removes the event tap and releases the retained self reference.
+    /// Removes the event tap cleanly without blocking the main thread.
     func stop() {
         stopTrustWatchdog()
-        if let tap = eventTap {
+        tapGeneration = UUID()
+        if let runner = tapThread {
             Self.log.notice("key tap removed")
-            CGEvent.tapEnable(tap: tap, enable: false)
-            if let source = runLoopSource {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            }
+            tapThread = nil
+            runner.requestStop()
         }
-        eventTap = nil
-        runLoopSource = nil
-
-        selfRetained?.release()
-        selfRetained = nil
     }
 
     // MARK: - Accessibility retry
-    // No system notification exists for Accessibility-trust changes, so this polls and also
-    // retries on app-activation. Do not bound it to a fixed timeout and give up: that leaves
-    // the feature dead until an app restart. (b00d.2)
+    // No reliable system notification exists for every Accessibility-trust edge case,
+    // so keep polling + activation retry alongside the distributed notification. (b00d.2)
 
     private var pollTimer: Timer?
     private var activationObserver: NSObjectProtocol?
@@ -139,10 +263,7 @@ final class BrightnessKeyService: @unchecked Sendable {
         if pollTimer == nil {
             Self.log.notice("key tap refused (Accessibility not granted for this build?), retrying every 2 s")
             pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
-                // The timer stays out of the main-actor block below. Handing it in reads as
-                // a race even though both halves run on the main run loop.
                 guard let self else { timer.invalidate(); return }
-                // Scheduled from the main actor, so it fires on the main run loop.
                 MainActor.assumeIsolated { self.armIfSettled() }
             }
         }
@@ -175,22 +296,17 @@ final class BrightnessKeyService: @unchecked Sendable {
     }
 
     // MARK: - Trust watchdog
-    // A revoke freezes clicks system-wide for ~1s while WindowServer force-times-out the tap;
-    // waiting for that timeout event means waiting through the freeze. So this polls trust
-    // faster than that timeout and tears the tap down itself the instant it drops. (kome)
+    // Fallback behind com.apple.accessibility.api: tears down the tap quickly if
+    // trust drops without a notification. (kome)
 
     private var trustWatchdog: Timer?
 
     private func startTrustWatchdog() {
         guard trustWatchdog == nil else { return }
-        // ponytail: 0.5s poll, well inside the ~1s WindowServer tap-timeout; AXIsProcessTrusted()
-        // is a cheap TCC lookup so 2x/sec while armed is negligible.
         trustWatchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
-            // As with the poll timer, the timer stays out of the main-actor block.
             guard let self else { timer.invalidate(); return }
-            // Scheduled from the main actor, so it fires on the main run loop.
             MainActor.assumeIsolated {
-                guard self.eventTap != nil, !AXIsProcessTrusted() else { return }
+                guard self.tapThread != nil, !AXIsProcessTrusted() else { return }
                 Self.log.notice("Accessibility trust dropped, tearing the key tap down")
                 self.disabledAt = ProcessInfo.processInfo.systemUptime
                 self.stop()
@@ -205,32 +321,31 @@ final class BrightnessKeyService: @unchecked Sendable {
     }
 
     // MARK: - Event Handling
-    // Called from the C callback which runs on the main run loop thread.
-    // We use nonisolated so Swift 6 doesn't complain about CGEvent (non-Sendable) crossing
-    // actor boundaries; all actual state access is done synchronously on the main thread.
+    // Called from the C callback on the dedicated key-tap background thread.
+    // All passthrough returns use passUnretained (never passRetained, which leaks
+    // every intercepted CGEvent).
 
-    /// Returns nil to consume the event, or a passthrough of `event` to let it
-    /// continue. Separated from the callback to keep the C-bridging function minimal.
     nonisolated func handleEventFromCallback(
         type: CGEventType,
-        event: CGEvent
+        event: CGEvent,
+        generation: UUID
     ) -> Unmanaged<CGEvent>? {
         // The system disabled the tap. Never re-enable it here: after a revoke,
         // AXIsProcessTrusted() keeps returning a cached true for a second or
         // two, and re-enabling in that window churns and freezes clicks
-        // system-wide. Tear it down instead and let retryUntilArmed re-install
-        // it once trust has actually resolved. (kome)
+        // system-wide. Stop the run loop and let retryUntilArmed re-install
+        // once trust has actually resolved. (kome)
         if type.rawValue == CGEventType.tapDisabledByTimeout.rawValue ||
            type.rawValue == CGEventType.tapDisabledByUserInput.rawValue {
             Self.log.notice("key tap disabled by the system (\(type.rawValue == CGEventType.tapDisabledByTimeout.rawValue ? "timeout" : "user input", privacy: .public)), re-arming after settle")
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self.disabledAt = ProcessInfo.processInfo.systemUptime
-                    self.stop()
-                    self.retryUntilArmed()
-                }
+            CFRunLoopStop(CFRunLoopGetCurrent())
+            Task { @MainActor [weak self] in
+                guard let self, self.tapGeneration == generation else { return }
+                self.disabledAt = ProcessInfo.processInfo.systemUptime
+                self.stop()
+                self.retryUntilArmed()
             }
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
 
         // Fallback: raw keyDown for brightness (144/145). In clamshell mode macOS can suppress
@@ -245,18 +360,18 @@ final class BrightnessKeyService: @unchecked Sendable {
             case 145, 107:
                 return routeBrightnessPress(up: false, event: event)
             default:
-                return Unmanaged.passRetained(event)
+                return Unmanaged.passUnretained(event)
             }
         }
 
         guard type.rawValue == Self.cgEventTypeSystemDefinedRaw else {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
 
         // Convert to NSEvent to inspect media-key subtype.
-        guard let nsEvent = NSEvent(cgEvent: event) else { return Unmanaged.passRetained(event) }
+        guard let nsEvent = NSEvent(cgEvent: event) else { return Unmanaged.passUnretained(event) }
         guard nsEvent.subtype.rawValue == Self.nxSubtypeAuxControlButtons else {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
 
         let data1 = nsEvent.data1
@@ -266,13 +381,13 @@ final class BrightnessKeyService: @unchecked Sendable {
         switch keyCode {
         case Self.nxKeytypeBrightnessUp, Self.nxKeytypeBrightnessDown:
             // For key-up events always pass through, only consume key-down on external displays.
-            guard isKeyDown else { return Unmanaged.passRetained(event) }
+            guard isKeyDown else { return Unmanaged.passUnretained(event) }
             return routeBrightnessPress(up: keyCode == Self.nxKeytypeBrightnessUp, event: event)
         case Self.nxKeytypeSoundUp, Self.nxKeytypeSoundDown, Self.nxKeytypeMute:
-            guard isKeyDown else { return Unmanaged.passRetained(event) }
+            guard isKeyDown else { return Unmanaged.passUnretained(event) }
             return routeVolumePress(keyCode: keyCode, event: event)
         default:
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
     }
 
@@ -281,48 +396,28 @@ final class BrightnessKeyService: @unchecked Sendable {
     /// ourselves, or a pass-through of `event` otherwise.
     nonisolated private func routeBrightnessPress(up: Bool, event: CGEvent) -> Unmanaged<CGEvent>? {
         let fine = event.flags.contains([.maskAlternate, .maskShift])
-        // Explicit targets (allDisplays/selected) win; only underCursor (or a
-        // selected set with nothing attached) falls through below. The tap
-        // runs on the main run loop, so assumeIsolated is safe here.
-        let hasExplicitTargets = MainActor.assumeIsolated { self.explicitTargets() != nil }
-        if hasExplicitTargets {
-            Task { @MainActor in
-                if let targets = self.explicitTargets() { self.adjustDisplays(targets, up: up, fine: fine) }
+        let snapshot = routingLock.withLock { $0 }
+
+        if snapshot.hasExplicitTargets {
+            Task { @MainActor [weak self] in
+                guard let self, let targets = self.explicitTargets() else { return }
+                self.adjustDisplays(targets, up: up, fine: fine)
             }
-            // Consume: we adjust every target (built-in included) ourselves, so
-            // macOS must not also bump the built-in on top.
             return nil
         }
 
-        let mouseLocation = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }),
-              let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-        else {
-            return Unmanaged.passRetained(event)
+        let pointer = CGEvent(source: nil)?.location ?? event.location
+        guard let matched = snapshot.externalDisplays.first(where: { $0.bounds.contains(pointer) }) else {
+            return Unmanaged.passUnretained(event)
         }
 
-        // Consume only when we can confirm the cursor is on a live, controllable
-        // external display: leaving clamshell briefly leaves NSScreen reporting a
-        // stale external Crisp has already dropped, and consuming there swallowed
-        // the press (built-in dead until macOS settled, ~30s). Fail safe: pass
-        // through if we can't confirm a live external. (issue #12)
-        let displayID = screenNumber
-        let isControllableExternal = MainActor.assumeIsolated {
-            guard let display = DisplayManagerAccessor.shared.displays.first(where: { $0.displayID == displayID })
-            else { return false }
-            return !display.isBuiltin
-        }
-        guard isControllableExternal else {
-            return Unmanaged.passRetained(event)
-        }
-
-        Task { @MainActor in
+        let displayID = matched.id
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             let displays = DisplayManagerAccessor.shared.displays
             guard let display = displays.first(where: { $0.displayID == displayID }) else { return }
             self.adjustDisplays([display], up: up, fine: fine)
         }
-
-        // Return nil to consume (suppress) the event so macOS doesn't also adjust built-in brightness.
         return nil
     }
 
@@ -330,17 +425,16 @@ final class BrightnessKeyService: @unchecked Sendable {
     /// default audio output is that monitor (issue #23): HDMI/DP audio has no
     /// macOS volume control otherwise, and any other route passes through.
     nonisolated private func routeVolumePress(keyCode: Int, event: CGEvent) -> Unmanaged<CGEvent>? {
-        // Resolved synchronously on the main thread (this tap runs on the main run
-        // loop): consume only when a live DDC-volume display owns the audio output.
-        let target = MainActor.assumeIsolated {
-            VolumeService.shared.displayForDefaultAudioOutput(in: DisplayManagerAccessor.shared.displays)
+        guard let targetID = routingLock.withLock({ $0.volumeTargetID }) else {
+            return Unmanaged.passUnretained(event)
         }
-        guard let target else { return Unmanaged.passRetained(event) }
 
         // Option+Shift moves a quarter of a stop, the same finer grid the brightness
         // keys use. Read off the event here, where the flags still are.
         let fine = event.flags.contains([.maskAlternate, .maskShift])
         Task { @MainActor in
+            guard let target = DisplayManagerAccessor.shared.displays.first(where: { $0.displayID == targetID })
+            else { return }
             let service = VolumeService.shared
             switch keyCode {
             case Self.nxKeytypeMute:

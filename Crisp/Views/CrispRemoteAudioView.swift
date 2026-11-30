@@ -97,8 +97,8 @@ final class CrispRemoteAudioService: ObservableObject {
         let transport = CrispAudioServer(backend: backend, sharedKey: { CrispRemoteAudioKeyStore.load() }) { [weak self] value in
             Task { @MainActor in
                 guard let self, self.generation == epoch else { return }
-                self.state = value
-                if value.halStatus != .unknown {
+                if self.state != value { self.state = value }
+                if value.halStatus != .unknown, self.halStatus != value.halStatus {
                     self.halStatus = value.halStatus
                 }
             }

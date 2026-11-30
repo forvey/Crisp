@@ -292,20 +292,43 @@ struct CrispAudioSession {
 
 enum CrispAudioPCM {
     static func floats(_ bytes: Data) -> [Float] {
-        let raw = Array(bytes)
-        return stride(from: 0, to: raw.count - 1, by: 2).map {
-            Float(Int16(bitPattern: UInt16(raw[$0]) | UInt16(raw[$0 + 1]) << 8)) / 32768
+        let count = bytes.count / 2
+        guard count > 0 else { return [] }
+        return bytes.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: UInt8.self)
+            return [Float](unsafeUninitializedCapacity: count) { buffer, initialized in
+                for index in 0..<count {
+                    let lo = UInt16(ptr[2 * index])
+                    let hi = UInt16(ptr[2 * index + 1]) << 8
+                    buffer[index] = Float(Int16(bitPattern: lo | hi)) / 32768
+                }
+                initialized = count
+            }
         }
     }
 
     static func bytes(_ samples: [Float]) -> Data {
-        var result = Data(capacity: samples.count * 2)
-        for sample in samples {
-            let finite = sample.isFinite ? sample : 0
-            let value = Int16(max(-32768, min(32767, (finite * 32768).rounded())))
-            let bits = UInt16(bitPattern: value)
-            result.append(UInt8(bits & 255))
-            result.append(UInt8(bits >> 8))
+        samples.withUnsafeBufferPointer { bytes($0) }
+    }
+
+    static func bytes(_ samples: ArraySlice<Float>) -> Data {
+        samples.withUnsafeBufferPointer { bytes($0) }
+    }
+
+    static func bytes(_ samples: UnsafeBufferPointer<Float>) -> Data {
+        let count = samples.count
+        guard count > 0 else { return Data() }
+        var result = Data(count: count * 2)
+        result.withUnsafeMutableBytes { raw in
+            let out = raw.bindMemory(to: UInt8.self)
+            for index in 0..<count {
+                let sample = samples[index]
+                let finite = sample.isFinite ? sample : 0
+                let value = Int16(max(-32768, min(32767, (finite * 32768).rounded())))
+                let bits = UInt16(bitPattern: value)
+                out[2 * index] = UInt8(truncatingIfNeeded: bits)
+                out[2 * index + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+            }
         }
         return result
     }

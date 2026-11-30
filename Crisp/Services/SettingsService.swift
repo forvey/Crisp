@@ -135,7 +135,10 @@ final class SettingsService: ObservableObject, @unchecked Sendable {
 
     /// Which displays the brightness keys act on. Default: the display under the cursor.
     @Published var brightnessKeyTarget: BrightnessKeyTarget = .underCursor {
-        didSet { defaults.set(brightnessKeyTarget.rawValue, forKey: Keys.brightnessKeyTarget) }
+        didSet {
+            defaults.set(brightnessKeyTarget.rawValue, forKey: Keys.brightnessKeyTarget)
+            BrightnessKeyService.shared.refreshRoutingSnapshot()
+        }
     }
 
     /// Displays chosen for the `.selected` brightness-key mode, stored by stable
@@ -144,6 +147,7 @@ final class SettingsService: ObservableObject, @unchecked Sendable {
     @Published var brightnessKeySelectedDisplayUUIDs: Set<String> = [] {
         didSet {
             defaults.set(Array(brightnessKeySelectedDisplayUUIDs), forKey: Keys.brightnessKeySelected)
+            BrightnessKeyService.shared.refreshRoutingSnapshot()
         }
     }
 

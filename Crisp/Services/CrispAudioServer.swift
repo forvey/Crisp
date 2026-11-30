@@ -36,7 +36,7 @@ extension CrispAudioBackend {
     func prepareProbeInput(_ completion: @escaping @Sendable (String?) -> Void) { completion(nil) }
 }
 
-struct CrispAudioServerState: Sendable {
+struct CrispAudioServerState: Equatable, Sendable {
     var listening = false
     var connected = false
     var microphone = false
@@ -62,6 +62,7 @@ final class CrispAudioServer: @unchecked Sendable {
     private var decoder = CrispAudioWire.Decoder()
     private var session = CrispAudioSession()
     private var state = CrispAudioServerState()
+    private var lastPublishedState: CrispAudioServerState?
     private var clock: DispatchSourceTimer?
     private var acceptedAt = 0.0
     private var sends = 0
@@ -143,7 +144,11 @@ final class CrispAudioServer: @unchecked Sendable {
     func stop() { queue.async { [self] in stopOnQueue(error: nil) } }
     func shutdown() { queue.sync { stopOnQueue(error: nil); backend.shutdown() } }
 
-    private func publish() { changed(state) }
+    private func publish() {
+        guard lastPublishedState != state else { return }
+        lastPublishedState = state
+        changed(state)
+    }
 
     private func normalizedSharedKey() -> String? {
         guard let key = sharedKeyProvider()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {

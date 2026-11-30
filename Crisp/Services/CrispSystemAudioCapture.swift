@@ -35,6 +35,11 @@ final class CrispSystemAudioCapture {
     private static let primingWatermark = 960                        // 40 ms pre-roll to absorb IOProc/timer jitter
     private static let highWatermark = 1440                          // 60 ms: emit extra packet to track clock drift
     private static let maxOutputFrames = 2400                        // 100 ms cap
+    private static let ticksToSeconds: Double = {
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        return Double(timebase.numer) / Double(timebase.denom) / 1e9
+    }()
 
     func start() throws {
         stop()
@@ -115,11 +120,9 @@ final class CrispSystemAudioCapture {
         guard let ring, let converter else {
             throw CrispAudioWire.Failure(reason: String(localized: "System audio capture is not running"))
         }
-        var timebase = mach_timebase_info_data_t()
-        mach_timebase_info(&timebase)
         let written = CrispRingLastWrite(ring.reference)
         let stalled = written == 0 ? ProcessInfo.processInfo.systemUptime - startedAt :
-            Double(mach_absolute_time() - written) * Double(timebase.numer) / Double(timebase.denom) / 1e9
+            Double(mach_absolute_time() - written) * Self.ticksToSeconds
         guard stalled < 3 else {
             throw CrispAudioWire.Failure(
                 reason: String(localized: "System audio capture produced no buffers. Check recording permission, then reconnect.")
@@ -132,7 +135,7 @@ final class CrispSystemAudioCapture {
             return CrispRingDrain(ring.reference, base, buffer.count)
         }
         if read > 0 {
-            output += try converter.convert(Array(drainBuffer.prefix(read)))
+            output += try converter.convert(drainBuffer.prefix(read))
         }
         if output.count > Self.maxOutputFrames {
             let excess = output.count - Self.maxOutputFrames
@@ -151,15 +154,13 @@ final class CrispSystemAudioCapture {
         }
 
         var packets: [Data] = []
-        let first = Array(output.prefix(Self.packetFrames))
+        packets.append(CrispAudioPCM.bytes(output.prefix(Self.packetFrames)))
         output.removeFirst(Self.packetFrames)
-        packets.append(CrispAudioPCM.bytes(first))
 
         // Drain a second packet when hardware sample clock runs ahead of the 20 ms timer.
         if output.count >= Self.highWatermark - Self.packetFrames {
-            let second = Array(output.prefix(Self.packetFrames))
+            packets.append(CrispAudioPCM.bytes(output.prefix(Self.packetFrames)))
             output.removeFirst(Self.packetFrames)
-            packets.append(CrispAudioPCM.bytes(second))
         }
         return packets
     }
