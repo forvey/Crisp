@@ -572,6 +572,7 @@ final class CrispAudioServer: @unchecked Sendable {
             if now - since >= Self.backlogStallLimit {
                 recorder?.count("audio.send_backlog_disconnect")
                 closeClient(error: String(localized: "Audio send backlog exceeded 100 ms; reconnect manually"))
+                return true
             }
         } else {
             backlogSince = now

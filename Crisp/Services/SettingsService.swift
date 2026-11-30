@@ -18,6 +18,7 @@ final class SettingsService: ObservableObject, @unchecked Sendable {
     static let shared = SettingsService()
 
     private let defaults = UserDefaults.standard
+    private var isLoading = false
     private let supportDir: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("Crisp", isDirectory: true)
@@ -136,6 +137,7 @@ final class SettingsService: ObservableObject, @unchecked Sendable {
     /// Which displays the brightness keys act on. Default: the display under the cursor.
     @Published var brightnessKeyTarget: BrightnessKeyTarget = .underCursor {
         didSet {
+            guard !isLoading else { return }
             defaults.set(brightnessKeyTarget.rawValue, forKey: Keys.brightnessKeyTarget)
             BrightnessKeyService.shared.refreshRoutingSnapshot()
         }
@@ -146,6 +148,7 @@ final class SettingsService: ObservableObject, @unchecked Sendable {
     /// reassign across reconnects). Ignored unless brightnessKeyTarget == .selected.
     @Published var brightnessKeySelectedDisplayUUIDs: Set<String> = [] {
         didSet {
+            guard !isLoading else { return }
             defaults.set(Array(brightnessKeySelectedDisplayUUIDs), forKey: Keys.brightnessKeySelected)
             BrightnessKeyService.shared.refreshRoutingSnapshot()
         }
@@ -243,6 +246,8 @@ final class SettingsService: ObservableObject, @unchecked Sendable {
     // MARK: - Load All
 
     private func loadAll() {
+        isLoading = true
+        defer { isLoading = false }
         // Authoritative SMAppService state, not just UserDefaults, in case the user toggled
         // it externally or after a fresh install.
         launchAtLogin = LaunchService.shared.isEnabled

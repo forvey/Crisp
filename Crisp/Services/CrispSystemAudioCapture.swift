@@ -169,6 +169,8 @@ final class CrispSystemAudioCapture {
         try packets().first ?? CrispAudioWire.silence
     }
 
+    deinit { stop() }
+
     func stop() {
         for (object, var address, block) in observed { AudioObjectRemovePropertyListenerBlock(object, &address, changeQueue, block) }
         observed.removeAll()
@@ -217,6 +219,8 @@ final class CrispHardwareAudioBackend: CrispAudioBackend, @unchecked Sendable {
         try capture.start()
         usage.start(onMicrophoneUse)
     }
+    deinit { stop() }
+
     func stop() {
         if let probeInput {
             _ = probeInput.stop(analyze: false); _ = microphone.finishProbeStats()

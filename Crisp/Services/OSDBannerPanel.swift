@@ -362,6 +362,8 @@ final class OSDBannerPanel: NSPanel {
 
     /// Leaves the window where the animations have it and lets them go.
     private func stopAnimations() {
+        growTimer?.invalidate()
+        growTimer = nil
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
             animator().alphaValue = alphaValue
@@ -370,6 +372,8 @@ final class OSDBannerPanel: NSPanel {
     }
 
     private func fadeOut() {
+        growTimer?.invalidate()
+        growTimer = nil
         exiting = true
         let service = OSDBannerService.self
         let reversed = glass != nil
