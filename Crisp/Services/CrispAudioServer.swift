@@ -50,6 +50,9 @@ struct CrispAudioServerState: Sendable {
 /// All connection/framing state belongs to queue. Neither audio real-time callback nor
 /// MainActor ever waits for network I/O. A backend may be synthetic for loopback tests.
 final class CrispAudioServer: @unchecked Sendable {
+    private static let maxPendingSends = 16
+    private static let backlogStallLimit: TimeInterval = 5.0
+
     private let queue = DispatchQueue(label: "com.crisp.remote-audio.network", qos: .userInitiated)
     private let backend: any CrispAudioBackend
     private let sharedKeyProvider: @Sendable () -> String?
@@ -62,6 +65,7 @@ final class CrispAudioServer: @unchecked Sendable {
     private var clock: DispatchSourceTimer?
     private var acceptedAt = 0.0
     private var sends = 0
+    private var backlogSince: TimeInterval?
     private var starved = false
     private var microphoneUse = CrispAudioWire.MicrophoneUse.unavailable
     private var probeMode: UInt8 = 0
@@ -319,6 +323,7 @@ final class CrispAudioServer: @unchecked Sendable {
         try? backend.setMicrophone(false)
         acceptedAt = ProcessInfo.processInfo.systemUptime
         sends = 0
+        backlogSince = nil
         starved = false
         state.error = nil
         state.halStatus = backend.halHealth()
@@ -523,10 +528,7 @@ final class CrispAudioServer: @unchecked Sendable {
             starved = true
         }
         recorder?.value("audio.pending_packets", Double(sends))
-        guard sends < 5 else {
-            recorder?.count("audio.send_backlog_disconnect")
-            closeClient(error: String(localized: "Audio send backlog exceeded 100 ms; reconnect manually")); return
-        }
+        if handleSendBacklog(now: now) { return }
         if probeMode == 1 {
             let pcm = AudioProbeSignal.pcm(probeSequence)
             probeSequence += 1
@@ -545,15 +547,33 @@ final class CrispAudioServer: @unchecked Sendable {
             return
         }
         for pcm in backend.downlinkPackets() {
-            guard sends < 5 else {
-                recorder?.count("audio.send_backlog_disconnect")
-                closeClient(error: String(localized: "Audio send backlog exceeded 100 ms; reconnect manually")); return
+            if sends >= Self.maxPendingSends {
+                backlogSince = backlogSince ?? now
+                break
             }
             guard pcm.count == CrispAudioWire.pcmBytes else {
                 closeClient(error: String(localized: "Invalid capture packet size")); return
             }
             send(.pcm(pcm), client)
         }
+    }
+
+    private func handleSendBacklog(now: TimeInterval) -> Bool {
+        guard sends >= Self.maxPendingSends else {
+            backlogSince = nil
+            return false
+        }
+        if let since = backlogSince {
+            if now - since >= Self.backlogStallLimit {
+                recorder?.count("audio.send_backlog_disconnect")
+                closeClient(error: String(localized: "Audio send backlog exceeded 100 ms; reconnect manually"))
+            }
+        } else {
+            backlogSince = now
+        }
+        // Drain capture buffer on schedule so stale audio does not accumulate while congested.
+        if probeMode == 0 { _ = backend.downlinkPackets() }
+        return true
     }
 
     private func send(_ message: CrispAudioWire.Message, _ connection: NWConnection) {
@@ -563,6 +583,7 @@ final class CrispAudioServer: @unchecked Sendable {
         connection.send(content: CrispAudioWire.encode(message), completion: .contentProcessed { [weak self, weak connection] error in
             guard let self, let connection, self.client === connection else { return }
             self.sends -= 1
+            self.backlogSince = nil
             if let began { recorder?.duration("audio.send_completion_ms", since: began) }
             if let error { self.closeClient(error: error.localizedDescription) }
         })
@@ -579,6 +600,7 @@ final class CrispAudioServer: @unchecked Sendable {
         session.disconnect()
         state.connected = false
         state.microphone = false
+        backlogSince = nil
         microphoneUse = .unavailable
         state.microphoneUse = .unavailable
         probeMode = 0
